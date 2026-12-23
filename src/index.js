@@ -255,7 +255,8 @@ export class Feed extends DurableObject {
           catch (e) {
             const t = errorText(e)
             if (GONE.test(t)) { this.forget(user); break }
-            if (t === 'CHAT_FORWARDS_RESTRICTED') await this.api('sendMessage', { chat_id: user, text: `https://t.me/${p.username}/${ids[0]}`, disable_notification: true, link_preview_options: { prefer_large_media: true } })
+            // Telegram makes no preview for a post of a protected channel, so the channel's name is the link: a bare address says nothing.
+            if (t === 'CHAT_FORWARDS_RESTRICTED') await this.api('sendMessage', { chat_id: user, text: p.title, entities: [{ type: 'text_link', offset: 0, length: p.title.length, url: `https://t.me/${p.username}/${ids[0]}` }], disable_notification: true, link_preview_options: { is_disabled: true } })
             // Deleted meanwhile, or already given before a crash: past it. Anything else keeps its place in the queue.
             else if (t !== 'MESSAGE_ID_INVALID' && t !== 'RANDOM_ID_DUPLICATE') { rep.errors.push(`forward ${p.username}/${ids[0]}: ${t}`); this.behind = true; break }
           }
