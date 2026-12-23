@@ -4,7 +4,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { Mt, errorText } from './mt.js'
 import { names } from './names.js'
-import { T } from './texts.js'
+import { T, lang } from './texts.js'
 
 const PER_USER = 1000, CHANNELS = 3000, CHECKS_A_DAY = 1000
 const SETTLE = 60                 // seconds a post must be old: the parts of an album arrive one by one
@@ -30,6 +30,8 @@ export class Feed extends DurableObject {
       CREATE TABLE IF NOT EXISTS pending (user INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (user, name)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS names (username TEXT PRIMARY KEY COLLATE NOCASE, id INTEGER NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS notes (user INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);`)
+    // Kept, because the list is also redrawn by the rounds, where no message tells the language.
+    if (!this.one("SELECT 1 x FROM pragma_table_info('users') WHERE name = 'lang'")) this.sql.exec("ALTER TABLE users ADD COLUMN lang TEXT NOT NULL DEFAULT 'en'")
   }
   all(q, ...a) { return this.sql.exec(q, ...a).toArray() }
   one(q, ...a) { return this.all(q, ...a)[0] }
@@ -48,19 +50,22 @@ export class Feed extends DurableObject {
     }
     const m = u.message, q = u.callback_query, from = (m ?? q)?.from
     if (!from || (m && m.chat.type !== 'private')) return
-    if (q) return this.press(q)
+    // Read anew each time: a language changed in Telegram changes here with the next message or button.
+    const l = lang(from.language_code), t = T[l]
+    this.sql.exec('UPDATE users SET lang = ? WHERE id = ? AND lang <> ?', l, from.id, l)
+    if (q) return this.press(q, t)
     const text = m.text ?? ''
     if (/^\/stop\b/.test(text)) {
-      await this.api('sendMessage', { chat_id: from.id, text: T.stopAsk, reply_markup: { inline_keyboard: [[{ text: T.stop, callback_data: 'stop', style: 'danger' }, { text: T.cancel, callback_data: 'done' }]] } })
+      await this.api('sendMessage', { chat_id: from.id, text: t.stopAsk, reply_markup: { inline_keyboard: [[{ text: t.stop, callback_data: 'stop', style: 'danger' }, { text: t.cancel, callback_data: 'done' }]] } })
       return this.wipe(from.id, m.message_id)
     }
-    this.sql.exec('INSERT OR IGNORE INTO users (id) VALUES (?)', from.id)
+    this.sql.exec('INSERT OR IGNORE INTO users (id, lang) VALUES (?, ?)', from.id, l)
     if (/^\/channels\b/.test(text)) {
       await this.panel(from.id, 0)
       return this.wipe(from.id, m.message_id)
     }
     const found = text.startsWith('/') ? { names: [], closed: [] } : names(m)
-    if (!found.names.length && !found.closed.length) return this.api('sendMessage', { chat_id: from.id, text: T.start })
+    if (!found.names.length && !found.closed.length) return this.api('sendMessage', { chat_id: from.id, text: t.start })
     this.order(from.id, found)
     await this.panel(from.id, 0)
     await this.wipe(from.id, m.message_id)
@@ -94,11 +99,11 @@ export class Feed extends DurableObject {
     this.sql.exec('INSERT INTO subs VALUES (?, ?, ?)', user, c.id, old ? old - 1 : c.cursor)
   }
 
-  async press(q) {
+  async press(q, t) {
     const user = q.from.id, [what, arg] = q.data.split(':'), msg = q.message?.message_id
     if (what === 'stop') {
       this.forget(user)
-      await this.api('editMessageText', { chat_id: user, message_id: msg, text: T.stopped })
+      await this.api('editMessageText', { chat_id: user, message_id: msg, text: t.stopped })
     } else if (what === 'done') {
       this.sql.exec('UPDATE users SET panel = NULL WHERE id = ? AND panel = ?', user, msg)
       await this.wipe(user, msg)
@@ -107,7 +112,7 @@ export class Feed extends DurableObject {
       const c = this.one('SELECT title FROM channels WHERE id = ?', Number(arg))
       this.sql.exec('DELETE FROM subs WHERE user = ? AND channel = ?', user, Number(arg))
       await this.panel(user, null, msg)
-      return this.api('answerCallbackQuery', { callback_query_id: q.id, text: c && T.removed(c.title) })
+      return this.api('answerCallbackQuery', { callback_query_id: q.id, text: c && t.removed(c.title) })
     }
     await this.api('answerCallbackQuery', { callback_query_id: q.id })
   }
@@ -118,7 +123,9 @@ export class Feed extends DurableObject {
   async panel(user, page, edit) {
     const u = this.one('SELECT * FROM users WHERE id = ?', user)
     if (!u) return
-    const t = T, rows = this.all('SELECT c.id, c.title, c.username FROM subs s JOIN channels c ON c.id = s.channel WHERE s.user = ? ORDER BY c.title COLLATE NOCASE', user)
+    const t = T[u.lang], rows = this.all('SELECT c.id, c.title, c.username FROM subs s JOIN channels c ON c.id = s.channel WHERE s.user = ?', user)
+    // SQLite knows the alphabet and the case of Latin letters only.
+    const abc = new Intl.Collator(u.lang, { numeric: true }); rows.sort((a, b) => abc.compare(a.title, b.title) || a.id - b.id)
     const pages = Math.max(1, Math.ceil(rows.length / PAGE)), p = Math.min(Math.max(0, page ?? u.page), pages - 1)
     const lines = [rows.length ? t.count(rows.length) : t.none], wait = this.waiting(user)
     if (wait) lines.push(t.checking(wait))
