@@ -2,6 +2,6 @@
 
 # Feed
 
-New posts of chosen Telegram channels in one chat, in order.
+Posts of chosen Telegram channels in one chat, by time: oldest at the top, newest at the bottom.
 
 [t.me/FeedChannelsBot](https://t.me/FeedChannelsBot)

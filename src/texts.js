@@ -3,8 +3,8 @@
 // No Latin @word in a text: Telegram turns it into a link to whoever holds that name.
 const en = {
   name: 'Feed',
-  about: 'New posts of chosen channels in one chat, in order.',
-  description: 'New posts of chosen channels in one chat, in order.\n\nA channel is added by its link, username or a forwarded post. Several at once too.',
+  about: 'Posts of chosen channels in one chat, by time: oldest at the top, newest at the bottom.',
+  description: 'Posts of chosen channels in one chat, by time: oldest at the top, newest at the bottom.\n\nA channel is added by its link, username or a forwarded post. Several at once too.',
   commands: { channels: 'list of channels', stop: 'stop and delete the data' },
   start: 'A channel is added by its link, username or a forwarded post. Several at once too.\n\nList: /channels',
   count: n => `Channels: ${n}`, none: 'No channels yet.', checking: n => `Checking: ${n}`,
@@ -15,8 +15,8 @@ const en = {
 }
 const uk = {
   name: 'Стрічка',
-  about: 'Нові дописи вибраних каналів в одному чаті, за порядком.',
-  description: 'Нові дописи вибраних каналів в одному чаті, за порядком.\n\nКанал додається посиланням, @іменем або пересланим дописом. Можна кілька одразу.',
+  about: 'Дописи вибраних каналів в одному чаті за часом виходу: старі зверху, нові знизу.',
+  description: 'Дописи вибраних каналів в одному чаті за часом виходу: старі зверху, нові знизу.\n\nКанал додається посиланням, @іменем або пересланим дописом. Можна кілька одразу.',
   commands: { channels: 'список каналів', stop: 'зупинити й видалити дані' },
   start: 'Канал додається посиланням, @іменем або пересланим дописом. Можна кілька одразу.\n\nСписок: /channels',
   count: n => `Каналів: ${n}`, none: 'Каналів поки немає.', checking: n => `Перевіряється: ${n}`,
@@ -27,8 +27,8 @@ const uk = {
 }
 const ru = {
   name: 'Лента',
-  about: 'Новые посты выбранных каналов в одном чате, по порядку.',
-  description: 'Новые посты выбранных каналов в одном чате, по порядку.\n\nКанал добавляется ссылкой, @именем или пересланным постом. Можно несколько сразу.',
+  about: 'Посты выбранных каналов в одном чате по времени выхода: старые сверху, новые снизу.',
+  description: 'Посты выбранных каналов в одном чате по времени выхода: старые сверху, новые снизу.\n\nКанал добавляется ссылкой, @именем или пересланным постом. Можно несколько сразу.',
   commands: { channels: 'список каналов', stop: 'остановить и удалить данные' },
   start: 'Канал добавляется ссылкой, @именем или пересланным постом. Можно несколько сразу.\n\nСписок: /channels',
   count: n => `Каналов: ${n}`, none: 'Каналов пока нет.', checking: n => `Проверяется: ${n}`,
