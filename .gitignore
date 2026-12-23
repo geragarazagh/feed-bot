@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+secrets.json
+.url
+.session
+.channels.json
+.try.py

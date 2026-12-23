@@ -1,0 +1,290 @@
+// Feed: a Telegram bot that forwards the new posts of chosen public channels into one chat, all channels in one order of
+// time. A webhook brings what people write to it, a cron starts the rounds; both reach one Durable Object, which holds
+// the data (SQLite) and the connection. The object and not the Worker does the work: 30 s of CPU against 10 ms.
+import { DurableObject } from 'cloudflare:workers'
+import { Mt, errorText } from './mt.js'
+import { names } from './names.js'
+import { T } from './texts.js'
+
+const PER_USER = 1000, CHANNELS = 3000, CHECKS_A_DAY = 1000
+const SETTLE = 60                 // seconds a post must be old: the parts of an album arrive one by one
+const DAY = 86400, KEEP = 3 * DAY // a first feed opens with the last day; posts nobody could be given are dropped after three
+const PATIENCE = 600              // seconds a first feed waits for the rest of a long list
+const PAGE = 40                   // rows of a list; Telegram takes 100 buttons under a message
+const CHECKING = 60_000           // ms of looking names up before the posts get their turn; the rest goes on in the next round
+const ROUND = 240_000             // ms of one round of deliveries; the rest waits for the next cron
+const GONE = /USER_IS_BLOCKED|INPUT_USER_DEACTIVATED|USER_DEACTIVATED/
+const now = () => Math.floor(Date.now() / 1000)
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+export class Feed extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env)
+    this.sql = ctx.storage.sql
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, panel INTEGER, page INTEGER NOT NULL DEFAULT 0, fed INTEGER NOT NULL DEFAULT 0, day INTEGER NOT NULL DEFAULT 0, checks INTEGER NOT NULL DEFAULT 0, first INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS channels (id INTEGER PRIMARY KEY, hash TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE, title TEXT NOT NULL, cursor INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS channels_name ON channels (username);
+      CREATE TABLE IF NOT EXISTS subs (user INTEGER NOT NULL, channel INTEGER NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (user, channel)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS posts (channel INTEGER NOT NULL, id INTEGER NOT NULL, ids TEXT NOT NULL, date INTEGER NOT NULL, PRIMARY KEY (channel, id)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS pending (user INTEGER NOT NULL, name TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (user, name)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS names (username TEXT PRIMARY KEY COLLATE NOCASE, id INTEGER NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS notes (user INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL);`)
+  }
+  all(q, ...a) { return this.sql.exec(q, ...a).toArray() }
+  one(q, ...a) { return this.all(q, ...a)[0] }
+
+  // ---- what people write
+
+  async api(method, body) {
+    const r = await fetch(`https://api.telegram.org/bot${this.env.BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    return r.json()
+  }
+
+  async update(u) {
+    if (u.my_chat_member) {
+      if (u.my_chat_member.chat.type === 'private' && u.my_chat_member.new_chat_member.status === 'kicked') this.forget(u.my_chat_member.chat.id)
+      return
+    }
+    const m = u.message, q = u.callback_query, from = (m ?? q)?.from
+    if (!from || (m && m.chat.type !== 'private')) return
+    if (q) return this.press(q)
+    const text = m.text ?? ''
+    if (/^\/stop\b/.test(text)) {
+      await this.api('sendMessage', { chat_id: from.id, text: T.stopAsk, reply_markup: { inline_keyboard: [[{ text: T.stop, callback_data: 'stop', style: 'danger' }, { text: T.cancel, callback_data: 'done' }]] } })
+      return this.wipe(from.id, m.message_id)
+    }
+    this.sql.exec('INSERT OR IGNORE INTO users (id) VALUES (?)', from.id)
+    if (/^\/channels\b/.test(text)) {
+      await this.panel(from.id, 0)
+      return this.wipe(from.id, m.message_id)
+    }
+    const found = text.startsWith('/') ? { names: [], closed: [] } : names(m)
+    if (!found.names.length && !found.closed.length) return this.api('sendMessage', { chat_id: from.id, text: T.start })
+    this.order(from.id, found)
+    await this.panel(from.id, 0)
+    await this.wipe(from.id, m.message_id)
+  }
+
+  // Takes the names in; the checking itself is done by the alarm, since a long list outlives a webhook.
+  order(user, { names, closed }) {
+    const u = this.one('SELECT day, checks FROM users WHERE id = ?', user), day = Math.floor(now() / DAY)
+    let checks = u.day === day ? u.checks : 0
+    for (const s of closed.slice(0, 20)) this.note(user, 'notChannel', s)
+    for (const name of names) {
+      const known = this.one('SELECT id, cursor FROM channels WHERE username = ?', name)
+      if (known) { this.subscribe(user, known); this.behind = true; continue }
+      if (this.count(user) + this.waiting(user) >= PER_USER || checks >= CHECKS_A_DAY) { this.note(user, 'full', ''); break }
+      this.sql.exec('INSERT OR IGNORE INTO pending VALUES (?, ?)', user, name); checks++
+    }
+    this.sql.exec('UPDATE users SET day = ?, checks = ?, first = iif(first, first, ?) WHERE id = ?', day, checks, now(), user)
+    this.ctx.storage.setAlarm(Date.now())
+  }
+  note(user, kind, text) { this.sql.exec('INSERT INTO notes VALUES (?, ?, ?)', user, kind, text) }
+  count(user) { return this.one('SELECT count(*) n FROM subs WHERE user = ?', user).n }
+  waiting(user) { return this.one('SELECT count(*) n FROM pending WHERE user = ?', user).n }
+
+  subscribe(user, c) {
+    if (this.one('SELECT 1 x FROM subs WHERE user = ? AND channel = ?', user, c.id)) return
+    if (this.count(user) >= PER_USER) return this.note(user, 'full', '')
+    // A feed that has shown nothing yet opens with the last day; a running one takes a new channel from now on, or old
+    // posts would land under newer ones.
+    const fed = this.one('SELECT fed FROM users WHERE id = ?', user)?.fed
+    const old = fed ? null : this.one('SELECT min(id) id FROM posts WHERE channel = ? AND date > ?', c.id, now() - DAY).id
+    this.sql.exec('INSERT INTO subs VALUES (?, ?, ?)', user, c.id, old ? old - 1 : c.cursor)
+  }
+
+  async press(q) {
+    const user = q.from.id, [what, arg] = q.data.split(':'), msg = q.message?.message_id
+    if (what === 'stop') {
+      this.forget(user)
+      await this.api('editMessageText', { chat_id: user, message_id: msg, text: T.stopped })
+    } else if (what === 'done') {
+      this.sql.exec('UPDATE users SET panel = NULL WHERE id = ? AND panel = ?', user, msg)
+      await this.wipe(user, msg)
+    } else if (what === 'page') await this.panel(user, Number(arg), msg)
+    else if (what === 'x') {
+      const c = this.one('SELECT title FROM channels WHERE id = ?', Number(arg))
+      this.sql.exec('DELETE FROM subs WHERE user = ? AND channel = ?', user, Number(arg))
+      await this.panel(user, null, msg)
+      return this.api('answerCallbackQuery', { callback_query_id: q.id, text: c && T.removed(c.title) })
+    }
+    await this.api('answerCallbackQuery', { callback_query_id: q.id })
+  }
+
+  wipe(user, id) { return this.api('deleteMessage', { chat_id: user, message_id: id }) }
+
+  // The one message that is not a post: the list, with what could not be added above it. A new one replaces the old.
+  async panel(user, page, edit) {
+    const u = this.one('SELECT * FROM users WHERE id = ?', user)
+    if (!u) return
+    const t = T, rows = this.all('SELECT c.id, c.title, c.username FROM subs s JOIN channels c ON c.id = s.channel WHERE s.user = ? ORDER BY c.title COLLATE NOCASE', user)
+    const pages = Math.max(1, Math.ceil(rows.length / PAGE)), p = Math.min(Math.max(0, page ?? u.page), pages - 1)
+    const lines = [rows.length ? t.count(rows.length) : t.none], wait = this.waiting(user)
+    if (wait) lines.push(t.checking(wait))
+    const notes = this.all('SELECT kind, text FROM notes WHERE user = ?', user), of = k => [...new Set(notes.filter(n => n.kind === k).map(n => n.text))]
+    for (const k of ['missing', 'notChannel']) if (of(k).length) lines.push(t[k](of(k).join(', ')))
+    if (of('full').length) lines.push(t.full(PER_USER))
+    if (of('busy').length) lines.push(t.busy)
+    const keyboard = rows.slice(p * PAGE, (p + 1) * PAGE).map(c => [{ text: c.title, url: `https://t.me/${c.username}` }, { text: '✕', callback_data: `x:${c.id}` }])
+    if (pages > 1) keyboard.push([{ text: '‹', callback_data: `page:${p - 1}` }, { text: `${p + 1} / ${pages}`, callback_data: `page:${p}` }, { text: '›', callback_data: `page:${p + 1}` }])
+    keyboard.push([{ text: t.done, callback_data: 'done', style: 'primary' }])
+    const body = { chat_id: user, text: lines.join('\n\n').slice(0, 4000), link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: keyboard } }
+    this.sql.exec('UPDATE users SET page = ? WHERE id = ?', p, user)
+    if (edit) return this.api('editMessageText', { ...body, message_id: edit })
+    if (u.panel) await this.wipe(user, u.panel)
+    const r = await this.api('sendMessage', { ...body, disable_notification: true })
+    if (r.ok) this.sql.exec('UPDATE users SET panel = ? WHERE id = ?', r.result.message_id, user)
+  }
+
+  forget(user) { for (const t of ['subs', 'pending', 'notes']) this.sql.exec(`DELETE FROM ${t} WHERE user = ?`, user); this.sql.exec('DELETE FROM users WHERE id = ?', user) }
+
+  // ---- the rounds
+
+  async alarm() { await this.round() }
+
+  // One at a time: whoever comes while a round runs asks for one more after it.
+  async round() {
+    if (this.running) { this.again = true; return }
+    this.running = true
+    try { do { this.again = false; await this.work() } while (this.again) } finally { this.running = false }
+  }
+
+  async work() {
+    const t0 = Date.now(), rep = { at: new Date().toISOString(), posts: 0, delivered: 0, errors: [] }
+    let mt
+    try {
+      if (!this.one('SELECT 1 x FROM subs LIMIT 1') && !this.one('SELECT 1 x FROM pending LIMIT 1')) return
+      mt = await Mt.open(this.env, this.ctx.storage)
+      await this.check(mt, rep)
+      await this.read(mt, rep)
+      // Rows read and written are counted by the free plan, so quiet rounds touch the big tables as little as they can.
+      if (rep.posts || this.behind || this.behind === undefined) await this.deliver(mt, rep, t0 + ROUND)
+      if (Date.now() - (this.tidied ?? 0) > 3600_000) { this.tidy(); this.tidied = Date.now() }
+    } catch (e) { rep.errors.push(String(e?.stack ?? e).slice(0, 500)) }
+    finally { await mt?.close() }
+    rep.ms = Date.now() - t0
+    await this.ctx.storage.put('report', rep)
+    if (rep.errors.length) { await this.ctx.storage.put('lastError', rep); console.error(JSON.stringify(rep.errors)) }
+  }
+
+  // Telegram lets a rested bot look up about 35 names in a row, then some 8 a minute, asking to wait up to half a minute
+  // (measured 2026-12-23). So a name once looked up is remembered for good.
+  async check(mt, rep) {
+    const users = new Set(), until = Date.now() + CHECKING
+    for (const p of this.all('SELECT * FROM pending LIMIT 200')) {
+      if (Date.now() > until) { this.again = true; break }
+      users.add(p.user)
+      let c = this.one('SELECT id, cursor FROM channels WHERE username = ?', p.name)
+      try {
+        if (!c) {
+          const kept = this.one('SELECT * FROM names WHERE username = ?', p.name), r = kept ?? await mt.resolve(p.name)
+          if (r?.id && !kept) this.sql.exec('INSERT INTO names VALUES (?, ?, ?, ?)', r.username, r.id, r.hash, r.title)
+          if (!r) this.note(p.user, 'missing', '@' + p.name)
+          else if (r.closed) this.note(p.user, 'notChannel', '@' + p.name)
+          else if (this.one('SELECT 1 x FROM channels WHERE id = ?', r.id)) {
+            this.sql.exec('UPDATE channels SET username = ?, title = ? WHERE id = ?', r.username, r.title, r.id)
+            c = this.one('SELECT id, cursor FROM channels WHERE id = ?', r.id)
+          } else if (this.one('SELECT count(*) n FROM channels').n >= CHANNELS) this.note(p.user, 'busy', '')
+          else {
+            const top = await mt.top(r), units = top ? await mt.posts(r, Math.max(1, top - 99), top) : []
+            const fresh = units.filter(u => u.date > now() - DAY)
+            // The last day is taken in at once; an album still arriving is left to the next reading.
+            const ready = fresh.filter(u => u.last <= now() - SETTLE), late = fresh.filter(u => u.last > now() - SETTLE)
+            c = { id: r.id, cursor: late.length ? Math.min(...late.flatMap(u => u.ids)) - 1 : top }
+            this.sql.exec('INSERT INTO channels VALUES (?, ?, ?, ?, ?)', r.id, r.hash, r.username, r.title, c.cursor)
+            for (const u of ready) this.keep(r.id, u)
+          }
+          if (!kept) await sleep(1000)
+        }
+      } catch (e) {
+        rep.errors.push(`check ${p.name}: ${errorText(e)}`)
+        // Asked to slow down: the names stay. A short wait is waited out here, a long one is left to the cron.
+        if (/FLOOD/.test(errorText(e))) { if (e.seconds <= 60) { await sleep(e.seconds * 1000 + 500); this.again = true } break }
+        this.note(p.user, 'missing', '@' + p.name)
+      }
+      this.sql.exec('DELETE FROM pending WHERE user = ? AND name = ?', p.user, p.name)
+      if (c && this.one('SELECT 1 x FROM users WHERE id = ?', p.user)) { this.subscribe(p.user, c); this.behind = true }
+    }
+    for (const u of users) { await this.panel(u, null, this.one('SELECT panel FROM users WHERE id = ?', u)?.panel); this.sql.exec('DELETE FROM notes WHERE user = ?', u) }
+  }
+
+  keep(channel, u) { u.ids.sort((a, b) => a - b); this.sql.exec('INSERT OR IGNORE INTO posts VALUES (?, ?, ?, ?)', channel, u.ids[0], JSON.stringify(u.ids), u.date) }
+
+  async read(mt, rep) {
+    const list = this.all('SELECT * FROM channels')
+    const next = async () => {
+      for (let c; (c = list.pop());) {
+        try {
+          const top = await mt.top(c)
+          while (c.cursor < top) {
+            const to = Math.min(top, c.cursor + 100), units = await mt.posts(c, c.cursor + 1, to)
+            const late = units.filter(u => u.last > now() - SETTLE || (to < top && u.ids.includes(to)))
+            const stop = late.length ? Math.min(...late.flatMap(u => u.ids)) - 1 : to
+            for (const u of units) if (!late.includes(u) && Math.max(...u.ids) <= stop) { this.keep(c.id, u); rep.posts++ }
+            if (stop <= c.cursor) break
+            c.cursor = stop
+            this.sql.exec('UPDATE channels SET cursor = ? WHERE id = ?', stop, c.id)
+            if (late.length) break
+          }
+        } catch (e) { rep.errors.push(`read ${c.username}: ${errorText(e)}`) }
+      }
+    }
+    await Promise.all(Array.from({ length: 6 }, next))
+  }
+
+  async deliver(mt, rep, until) {
+    // A first feed waits until its whole list is looked up: what is found later would land under what has been shown.
+    this.behind = false
+    const users = this.all('SELECT DISTINCT s.user FROM subs s JOIN posts p ON p.channel = s.channel AND p.id > s.since JOIN users u ON u.id = s.user WHERE u.fed = 1 OR u.first < ? OR NOT EXISTS (SELECT 1 FROM pending w WHERE w.user = s.user)', now() - PATIENCE).map(r => r.user)
+    const next = async () => {
+      for (let user; (user = users.pop()) && Date.now() < until;) {
+        const queue = this.all('SELECT p.channel, p.id, p.ids, c.hash, c.username, c.title FROM subs s JOIN posts p ON p.channel = s.channel AND p.id > s.since JOIN channels c ON c.id = p.channel WHERE s.user = ? ORDER BY p.date, p.channel, p.id', user)
+        for (const p of queue) {
+          if (Date.now() > until) { this.behind = true; break }
+          if (!this.one('SELECT 1 x FROM subs WHERE user = ? AND channel = ?', user, p.channel)) continue
+          const ids = JSON.parse(p.ids)
+          try { await mt.forward({ id: p.channel, hash: p.hash }, ids, user) }
+          catch (e) {
+            const t = errorText(e)
+            if (GONE.test(t)) { this.forget(user); break }
+            if (t === 'CHAT_FORWARDS_RESTRICTED') await this.api('sendMessage', { chat_id: user, text: `https://t.me/${p.username}/${ids[0]}`, disable_notification: true, link_preview_options: { prefer_large_media: true } })
+            // Deleted meanwhile, or already given before a crash: past it. Anything else keeps its place in the queue.
+            else if (t !== 'MESSAGE_ID_INVALID' && t !== 'RANDOM_ID_DUPLICATE') { rep.errors.push(`forward ${p.username}/${ids[0]}: ${t}`); this.behind = true; break }
+          }
+          this.sql.exec('UPDATE subs SET since = ? WHERE user = ? AND channel = ? AND since < ?', p.id, user, p.channel, p.id)
+          this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user)
+          rep.delivered++
+          await sleep(1050)                 // one chat takes about a message a second
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: 20 }, next))   // with the pause: at most 20 a second of the 30 a bot may send
+    if (users.length) this.behind = true
+  }
+
+  tidy() {
+    this.sql.exec('DELETE FROM posts WHERE date < ?', now() - KEEP)
+    this.sql.exec('DELETE FROM channels WHERE id NOT IN (SELECT channel FROM subs)')
+    this.sql.exec('DELETE FROM posts WHERE channel NOT IN (SELECT id FROM channels)')
+  }
+
+  async status() {
+    const n = t => this.one(`SELECT count(*) n FROM ${t}`).n
+    return { users: n('users'), channels: n('channels'), subs: n('subs'), pending: n('pending'), posts: n('posts'), report: await this.ctx.storage.get('report'), lastError: await this.ctx.storage.get('lastError') }
+  }
+}
+
+const feed = env => env.FEED.get(env.FEED.idFromName('main'))
+
+export default {
+  async fetch(req, env) {
+    // Telegram signs each call with the secret given to setWebhook; to everyone else there is nothing here.
+    if (req.headers.get('x-telegram-bot-api-secret-token') !== env.HOOK) return new Response(null, { status: 404 })
+    if (req.method !== 'POST') return Response.json(await feed(env).status())
+    // Always 200: an update that broke something would otherwise come back for a day.
+    try { await feed(env).update(await req.json()) } catch (e) { console.error(e?.stack ?? e) }
+    return new Response(null)
+  },
+  async scheduled(_, env) { await feed(env).round() },
+}
