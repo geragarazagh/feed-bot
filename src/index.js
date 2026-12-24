@@ -178,7 +178,7 @@ export class Feed extends DurableObject {
     if (edit) {
       const r = await this.api('editMessageText', { ...body, message_id: edit })
       // The person deleted the list by hand: what it was to say goes into a new one.
-      if (r.ok || edit !== u.panel || !/not found/.test(r.description)) return
+      if (r.ok || !/not found/.test(r.description) || this.one('SELECT panel FROM users WHERE id = ?', user)?.panel !== edit) return
       this.sql.exec('UPDATE users SET panel = NULL WHERE id = ?', user); u.panel = null
       if (!notes.length) return
     }
@@ -329,8 +329,7 @@ export class Feed extends DurableObject {
       while (users.length && Date.now() < until) {
         const { user, first } = users.pop()
         const queue = this.all('SELECT p.channel, p.id, p.ids, c.hash, c.username, c.title FROM subs s JOIN posts p ON p.channel = s.channel AND p.id > s.since JOIN channels c ON c.id = p.channel WHERE s.user = ? ORDER BY p.date, p.channel, p.id', user)
-        // Channels refused one after another with nothing given between them, and the posts passed by meanwhile.
-        const refused = new Set(); let passed = []
+        const refused = new Set(); let held = []       // refused since the last post given: their channels, and the posts
         const past = p => this.sql.exec('UPDATE subs SET since = ? WHERE user = ? AND channel = ? AND since < ?', p.id, user, p.channel, p.id)
         for (const p of queue) {
           if (Date.now() > until) { this.behind = true; break }
@@ -348,22 +347,22 @@ export class Feed extends DurableObject {
           // Deleted meanwhile, or already given before a crash: past it without a word.
           const given = !t, silent = t === 'MESSAGE_ID_INVALID' || t === 'RANDOM_ID_DUPLICATE'
           if (!given && !silent) rep.errors.push(`forward ${p.username}/${ids[0]}: ${t}`)
-          // A refusal of this one post is passed by, or it would hold the whole feed for three days. A flood, a broken
-          // line or a person who cannot be reached would refuse the next one too: the post keeps its place.
-          // So do refusals from three channels in a row: that is the person, not the posts, and none of them is passed by.
-          // A closed channel (CHANNEL_…) says nothing about the person.
-          if (!given && !silent && !t.startsWith('CHANNEL_') && !t.startsWith('!')) refused.add(p.channel)
-          if (t.startsWith('!') || /^(PEER_ID|USER_ID|INPUT_USER)/.test(t) || refused.size >= 3) {
+          // A flood, a broken line or a person who cannot be reached would refuse the next post too: the queue waits.
+          // Any other refusal must not hold the feed, and may be the post's or the person's: the next ones are tried, and
+          // the refused are passed by only once one of them is given. A post of a closed channel (CHANNEL_…) is gone.
+          const gone = given || silent || t.startsWith('CHANNEL_')
+          if (!gone) { refused.add(p.channel); held.push(p) }
+          if (t.startsWith('!') || /^(PEER_ID|USER_ID|INPUT_USER)/.test(t) || (refused.size >= 3 && held.length >= 10)) {
             this.behind = true
             if (/FLOOD|Too Many/.test(t) && ++floods >= 3) users.length = 0     // three people: the bot itself is slowed down
             break
           }
-          if (given) { passed.forEach(past); passed = []; refused.clear() }
-          if (given || silent) past(p); else passed.push(p)
+          if (given) { held.forEach(past); held = []; refused.clear() }
+          if (gone) past(p)
           if (given) { this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user); rep.delivered++ }
           await sleep(1050)                 // one chat takes about a message a second
         }
-        if (refused.size < 3) passed.forEach(past)
+        if (held.length) this.behind = true  // tried again next round, for three days at most (KEEP)
       }
     }
     await Promise.all(Array.from({ length: 20 }, next))   // with the pause: at most 20 a second of the 30 a bot may send
