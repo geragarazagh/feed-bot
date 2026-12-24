@@ -175,7 +175,13 @@ export class Feed extends DurableObject {
     keyboard.push([{ text: t.done, callback_data: 'done', style: 'primary' }])
     const body = { chat_id: user, text: lines.join('\n\n').slice(0, 4000), link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: keyboard } }
     this.sql.exec('UPDATE users SET page = ? WHERE id = ?', p, user)
-    if (edit) return this.api('editMessageText', { ...body, message_id: edit })
+    if (edit) {
+      const r = await this.api('editMessageText', { ...body, message_id: edit })
+      // The person deleted the list by hand: what it was to say goes into a new one.
+      if (r.ok || edit !== u.panel || !/not found/.test(r.description)) return
+      this.sql.exec('UPDATE users SET panel = NULL WHERE id = ?', user); u.panel = null
+      if (!notes.length) return
+    }
     if (u.panel) { this.sql.exec('UPDATE users SET panel = NULL WHERE id = ?', user); await this.wipe(user, u.panel) }
     const r = await this.api('sendMessage', { ...body, disable_notification: true })
     if (r.ok) this.sql.exec('UPDATE users SET panel = ? WHERE id = ?', r.result.message_id, user)
@@ -323,7 +329,9 @@ export class Feed extends DurableObject {
       while (users.length && Date.now() < until) {
         const { user, first } = users.pop()
         const queue = this.all('SELECT p.channel, p.id, p.ids, c.hash, c.username, c.title FROM subs s JOIN posts p ON p.channel = s.channel AND p.id > s.since JOIN channels c ON c.id = p.channel WHERE s.user = ? ORDER BY p.date, p.channel, p.id', user)
-        const refused = new Set()        // channels refused one after another, with nothing given between them
+        // Channels refused one after another with nothing given between them, and the posts passed by meanwhile.
+        const refused = new Set(); let passed = []
+        const past = p => this.sql.exec('UPDATE subs SET since = ? WHERE user = ? AND channel = ? AND since < ?', p.id, user, p.channel, p.id)
         for (const p of queue) {
           if (Date.now() > until) { this.behind = true; break }
           if (!this.one('SELECT 1 x FROM subs WHERE user = ? AND channel = ?', user, p.channel)) continue
@@ -342,18 +350,20 @@ export class Feed extends DurableObject {
           if (!given && !silent) rep.errors.push(`forward ${p.username}/${ids[0]}: ${t}`)
           // A refusal of this one post is passed by, or it would hold the whole feed for three days. A flood, a broken
           // line or a person who cannot be reached would refuse the next one too: the post keeps its place.
-          // So do refusals from three channels in a row: that is the person, not the posts.
-          if (given) refused.clear(); else if (!silent) refused.add(p.channel)
+          // So do refusals from three channels in a row: that is the person, not the posts, and none of them is passed by.
+          // A closed channel (CHANNEL_…) says nothing about the person.
+          if (!given && !silent && !t.startsWith('CHANNEL_') && !t.startsWith('!')) refused.add(p.channel)
           if (t.startsWith('!') || /^(PEER_ID|USER_ID|INPUT_USER)/.test(t) || refused.size >= 3) {
             this.behind = true
             if (/FLOOD|Too Many/.test(t) && ++floods >= 3) users.length = 0     // three people: the bot itself is slowed down
             break
           }
-          this.sql.exec('UPDATE subs SET since = ? WHERE user = ? AND channel = ? AND since < ?', p.id, user, p.channel, p.id)
-          this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user)
-          if (given) rep.delivered++
+          if (given) { passed.forEach(past); passed = []; refused.clear() }
+          if (given || silent) past(p); else passed.push(p)
+          if (given) { this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user); rep.delivered++ }
           await sleep(1050)                 // one chat takes about a message a second
         }
+        if (refused.size < 3) passed.forEach(past)
       }
     }
     await Promise.all(Array.from({ length: 20 }, next))   // with the pause: at most 20 a second of the 30 a bot may send
