@@ -38,7 +38,8 @@ export class Feed extends DurableObject {
     if (!this.one("SELECT 1 x FROM pragma_table_info('users') WHERE name = 'lang'")) this.sql.exec("ALTER TABLE users ADD COLUMN lang TEXT NOT NULL DEFAULT 'en'")
     // How many times in a row Telegram refused to read a channel, and when it was last asked.
     if (!this.one("SELECT 1 x FROM pragma_table_info('channels') WHERE name = 'refused'")) for (const f of ['refused', 'asked']) this.sql.exec(`ALTER TABLE channels ADD COLUMN ${f} INTEGER NOT NULL DEFAULT 0`)
-    // The list message a note was first sent in: it stands there, and the next list no longer says it.
+    // When a note was first sent in a list. A list sent a minute later or more no longer says it; two in a row both do,
+    // since the second takes the first one's place at once.
     if (!this.one("SELECT 1 x FROM pragma_table_info('notes') WHERE name = 'seen'")) this.sql.exec('ALTER TABLE notes ADD COLUMN seen INTEGER')
     this.lines = new Map(); this.queued = new Set()
   }
@@ -86,7 +87,7 @@ export class Feed extends DurableObject {
     let checks = u.day === day ? u.checks : 0
     for (const s of closed.slice(0, 20)) this.note(user, 'notChannel', s)
     for (const name of names) {
-      this.sql.exec("DELETE FROM notes WHERE user = ? AND kind = 'missing' AND text = ? COLLATE NOCASE", user, '@' + name)   // asked anew
+      this.sql.exec("DELETE FROM notes WHERE user = ? AND kind IN ('missing', 'notChannel') AND text = ? COLLATE NOCASE", user, '@' + name)   // asked anew
       const known = this.known(name)
       if (known) { this.subscribe(user, known); this.behind = true; continue }
       if (this.count(user) + this.waiting(user) >= PER_USER || checks >= CHECKS_A_DAY) { this.note(user, 'full', ''); break }
@@ -168,7 +169,7 @@ export class Feed extends DurableObject {
     const pages = Math.max(1, Math.ceil(rows.length / PAGE)), p = Math.min(Math.max(0, page ?? u.page), pages - 1)
     const lines = [rows.length ? t.count(rows.length) : t.none], wait = this.waiting(user)
     if (wait) lines.push(t.checking(wait))
-    if (!edit) this.sql.exec('DELETE FROM notes WHERE user = ? AND seen IS NOT NULL', user)
+    if (!edit) this.sql.exec('DELETE FROM notes WHERE user = ? AND seen < ?', user, now() - 60)
     const last = this.one('SELECT max(rowid) id FROM notes').id ?? 0
     const notes = this.all('SELECT kind, text FROM notes WHERE user = ?', user), of = k => [...new Set(notes.filter(n => n.kind === k).map(n => n.text))]
     // The short lines first: a long list of names may be cut at the end.
@@ -193,7 +194,7 @@ export class Feed extends DurableObject {
     const r = await this.api('sendMessage', { ...body, disable_notification: true })
     if (!r.ok) return
     this.sql.exec('UPDATE users SET panel = ? WHERE id = ?', r.result.message_id, user)
-    this.sql.exec('UPDATE notes SET seen = ? WHERE user = ? AND rowid <= ?', r.result.message_id, user, last)
+    this.sql.exec('UPDATE notes SET seen = ? WHERE user = ? AND rowid <= ? AND seen IS NULL', now(), user, last)
   }
 
   forget(user) { for (const t of ['subs', 'pending', 'notes']) this.sql.exec(`DELETE FROM ${t} WHERE user = ?`, user); this.sql.exec('DELETE FROM users WHERE id = ?', user) }
@@ -261,7 +262,8 @@ export class Feed extends DurableObject {
             this.sql.exec('UPDATE channels SET username = ?, title = ? WHERE id = ?', r.username, top?.title ?? r.title, r.id)
             c = this.one('SELECT id, cursor, refused FROM channels WHERE id = ?', r.id)
             // It was closed and is open again: this person begins with today, not with what came out meanwhile.
-            if (c.refused) { c.cursor = (top ?? await mt.top(r)).id; this.sql.exec('UPDATE channels SET refused = 0 WHERE id = ?', r.id) }
+            // -1: open, but its next reading still passes by what is too old (read).
+            if (c.refused > 0) { c.cursor = (top ?? await mt.top(r)).id; this.sql.exec('UPDATE channels SET refused = -1 WHERE id = ?', r.id) }
           } else if (!this.room(p.user)) this.note(p.user, 'busy', '')
           else {
             const { id: last, title } = top ?? await mt.top(r), units = last ? await mt.posts(r, Math.max(1, last - 99), last) : []
@@ -321,8 +323,8 @@ export class Feed extends DurableObject {
             const to = Math.min(top, c.cursor + 100), units = await mt.posts(c, c.cursor + 1, to)
             const late = units.filter(u => u.last > now() - SETTLE || (to < top && u.ids.includes(to)))
             const stop = late.length ? Math.min(...late.flatMap(u => u.ids)) - 1 : to
-            // Older than what is kept at all: a channel that was closed for a month and is open again.
-            for (const u of units) if (!late.includes(u) && Math.max(...u.ids) <= stop && u.date > now() - KEEP) { this.keep(c.id, u); rep.posts++ }
+            // A channel that was closed for a month and is open again brings the last three days, not the month.
+            for (const u of units) if (!late.includes(u) && Math.max(...u.ids) <= stop && (!c.refused || u.date > now() - KEEP)) { this.keep(c.id, u); rep.posts++ }
             if (stop <= c.cursor) break
             c.cursor = stop
             this.sql.exec('UPDATE channels SET cursor = ? WHERE id = ?', stop, c.id)
@@ -383,12 +385,24 @@ export class Feed extends DurableObject {
             if (/FLOOD|Too Many/.test(t) && ++floods >= 3) users.length = 0     // three people: the bot itself is slowed down
             break
           }
+          let stop = false
           if (given) {
-            for (const h of held) { await sleep(1050); if ((await link(h)).startsWith('!')) break; past(h); held = held.filter(x => x !== h) }
-            refused.clear()
+            for (const h of [...held]) {
+              if (Date.now() > until) { stop = true; break }
+              if (this.one('SELECT 1 x FROM subs WHERE user = ? AND channel = ?', user, h.channel)) {
+                await sleep(1050)
+                const e = await link(h)
+                if (e.startsWith('!') || GONE.test(e)) { stop = true; if (/FLOOD|Too Many/.test(e) && ++floods >= 3) users.length = 0; break }
+                if (e) rep.errors.push(`link ${h.username}/${h.id}: ${e}`)
+                past(h)
+              }
+              held = held.filter(x => x !== h)
+            }
+            if (!stop) refused.clear()
           }
           // A place is one number a channel: past a later post is past a refused one that still waits.
           if (gone && !held.some(h => h.channel === p.channel)) past(p)
+          if (stop) { this.behind = true; this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user); rep.delivered++; break }
           if (given) { this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user); rep.delivered++ }
           await sleep(1050)                 // one chat takes about a message a second
         }
