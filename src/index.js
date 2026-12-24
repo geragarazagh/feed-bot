@@ -370,10 +370,12 @@ export class Feed extends DurableObject {
           try { await mt.forward({ id: p.channel, hash: p.hash }, ids, user, first) } catch (e) { t = errorText(e); if (!refusal(e) && t !== 'RANDOM_ID_DUPLICATE') t = `! ${t}` }     // the repeat comes as a 500
           // Telegram makes no preview for a post of a protected channel, so the channel's name is the link: a bare address
           // says nothing. The same for a voice message to a person who takes none.
-          if (/^CHAT_FORWARDS_RESTRICTED$|_FORBIDDEN$/.test(t)) t = await link(p)
+          const linked = /^CHAT_FORWARDS_RESTRICTED$|_FORBIDDEN$/.test(t)
+          if (linked) t = await link(p)
           if (GONE.test(t)) { this.forget(user); break }
-          // Deleted meanwhile, or already given before a crash: past it without a word.
-          const given = !t, silent = t === 'MESSAGE_ID_INVALID' || t === 'RANDOM_ID_DUPLICATE'
+          // Already given before a crash or a cut round: given all the same, so the refused ones before it get their links now.
+          // Deleted meanwhile: past it without a word.
+          const given = !t || t === 'RANDOM_ID_DUPLICATE', silent = t === 'MESSAGE_ID_INVALID'
           if (!given && !silent) rep.errors.push(`forward ${p.username}/${ids[0]}: ${t}`)
           // A flood, a broken line or a person who cannot be reached would refuse the next post too: the queue waits.
           // Any other refusal must not hold the feed, and may be the post's or the person's: the next ones are tried, and
@@ -400,8 +402,9 @@ export class Feed extends DurableObject {
             }
             if (!stop) refused.clear()
           }
-          // A place is one number a channel: past a later post is past a refused one that still waits.
-          if (gone && !held.some(h => h.channel === p.channel)) past(p)
+          // A place is one number a channel: past a later post is past a refused one that still waits. Links cut off (stop)
+          // go on with this very post, which Telegram then calls a repeat; a link has no such id and would come twice.
+          if (gone && (!stop || linked) && !held.some(h => h.channel === p.channel)) past(p)
           if (stop) { this.behind = true; this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user); rep.delivered++; break }
           if (given) { this.sql.exec('UPDATE users SET fed = 1 WHERE id = ? AND fed = 0', user); rep.delivered++ }
           await sleep(1050)                 // one chat takes about a message a second
