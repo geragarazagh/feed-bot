@@ -13,6 +13,10 @@ class Platform extends WebPlatform {
 const long = s => Long.fromString(String(s))
 const input = c => ({ _: 'inputChannel', channelId: c.id, accessHash: long(c.hash) })
 export const errorText = e => e?.text ?? e?.message ?? String(e)
+// Telegram's own «no» to what was asked (400, 403, 406), not a flood (420), a fault of its servers or a broken line.
+export const refusal = e => typeof e?.text === 'string' && [400, 403, 406].includes(e.code)
+// A channel may hold several names; the one it shows is the first active.
+const namesOf = c => [...new Set([c.username, ...(c.usernames ?? []).filter(u => u.active).map(u => u.username)].filter(Boolean))]
 
 export class Mt {
   static async open(env, storage) {
@@ -23,7 +27,8 @@ export class Mt {
     const session = await storage.get('session')
     if (session) await tg.importSession(session)
     await tg.start({ botToken: env.BOT_TOKEN })
-    if (!session) await storage.put('session', await tg.exportSession())
+    const fresh = await tg.exportSession()      // Telegram may move the bot to another server or give a new key
+    if (fresh !== session) await storage.put('session', fresh)
     return new Mt(tg)
   }
   constructor(tg) { this.tg = tg }
@@ -38,18 +43,20 @@ export class Mt {
     return c?.broadcast ? { id: c.id, hash: c.accessHash.toString(), username: name, title: c.title } : { closed: true }
   }
 
-  // The id of the newest post. Asked as the difference from the very beginning: a long one is answered with the top
+  // The newest post: { id, title, names }, the channel's title and public names as they are today. Asked as the difference from the very beginning: a long one is answered with the top
   // message alone, a short one is walked to its end.
   async top(c) {
-    let pts = 1, top = 0
+    let pts = 1, top = 0, now = {}
     for (let i = 0; i < 20; i++) {
       const r = await this.tg.call({ _: 'updates.getChannelDifference', force: true, channel: input(c), filter: { _: 'channelMessagesFilterEmpty' }, pts, limit: 100 })
-      if (r._ === 'updates.channelDifferenceTooLong') return r.dialog.topMessage
+      const chat = r.chats?.find(x => x._ === 'channel' && x.id === c.id)
+      if (chat) now = { title: chat.title, names: namesOf(chat) }
+      if (r._ === 'updates.channelDifferenceTooLong') return { ...now, id: r.dialog.topMessage }
       for (const m of r.newMessages ?? []) top = Math.max(top, m.id)
       if (r.final || r.pts <= pts) break
       pts = r.pts
     }
-    return top
+    return { ...now, id: top }
   }
 
   // Posts with ids from..to (at most 100), albums whole: [{ ids, date, last }].
@@ -65,9 +72,10 @@ export class Mt {
     return [...units.values()]
   }
 
-  // A random id made of the reader and the post: Telegram refuses a repeat, so a crash cannot double a post.
-  forward(c, ids, user) {
-    const rnd = id => long(BigInt.asIntN(64, (BigInt(user) * 0x9E3779B97F4A7C15n) ^ (BigInt(c.id) << 22n) ^ BigInt(id)))
+  // A random id made of the reader and the post: Telegram refuses a repeat, so a crash cannot double a post. The moment
+  // the feed was begun is in it, so a feed stopped and begun again is given the same posts anew.
+  forward(c, ids, user, first) {
+    const rnd = id => long(BigInt.asIntN(64, ((BigInt(user) + (BigInt(first) << 64n)) * 0x9E3779B97F4A7C15F39CC0605CEDC835n >> 64n) ^ (BigInt(c.id) << 22n) ^ BigInt(id)))
     return this.tg.call({ _: 'messages.forwardMessages', silent: true, id: ids, randomId: ids.map(rnd),
       fromPeer: { _: 'inputPeerChannel', channelId: c.id, accessHash: long(c.hash) },
       toPeer: { _: 'inputPeerUser', userId: user, accessHash: Long.ZERO } })     // a bot may address its users without a hash
